@@ -5,10 +5,13 @@ name: Dependabot auto-merge
 # major can change behaviour silently and someone should decide whether to adapt
 # to it — and whether it brings capabilities worth using.
 #
-# Safe pattern: this workflow reads PR metadata and merges. It NEVER checks out
-# or executes PR code, which is what makes `pull_request_target` acceptable here.
+# The job only reads metadata and calls the merge API; PR code is never checked
+# out or run. It runs on pull_request because GitHub blocks pull_request_target
+# in public repos from 2026-12-02. Dependabot's pull_request runs get a
+# read-only token unless `permissions:` raises it, fork PRs always get a
+# read-only token, and the actor gate skips every run Dependabot did not trigger.
 
-on: pull_request_target
+on: pull_request
 
 permissions:
   contents: write
