@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { gunzipSync } from "node:zlib";
+import { openCellFile, type CellValues } from "./cell-file";
 
 /**
  * Grounded NASA NEX-GDDP-CMIP6 lookup (see scripts/build_nex_gddp.py). One artifact, one
@@ -113,7 +113,7 @@ export interface DegreeDayLookup extends NexBase {
   horizons: DegreeDayHorizon[];
 }
 
-let cached: { manifest: NexManifest; raster: Uint16Array; index: Map<string, number> } | undefined;
+let cached: { manifest: NexManifest; raster: CellValues; index: Map<string, number> } | undefined;
 
 function dataPath(relativePath: string): string {
   return path.resolve(import.meta.dirname, "..", relativePath);
@@ -123,17 +123,11 @@ function layerKey(indicator: string, scenario: string, window: string): string {
   return `${indicator}|${scenario}|${window}`;
 }
 
-function load(): { manifest: NexManifest; raster: Uint16Array; index: Map<string, number> } {
+function load(): { manifest: NexManifest; raster: CellValues; index: Map<string, number> } {
   if (cached) return cached;
   const manifest = JSON.parse(fs.readFileSync(dataPath("data/nex-gddp.json"), "utf-8")) as NexManifest;
-  const gz = fs.readFileSync(dataPath(`data/${manifest.raster.file}`));
-  const buf = gunzipSync(gz);
-  const expected = manifest.layers.length * manifest.raster.layerCells * 2;
-  if (buf.length !== expected) {
-    throw new Error(`nex-gddp raster size ${buf.length} != expected ${expected}`);
-  }
-  const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.length);
-  const raster = new Uint16Array(ab);
+  const name = path.basename(manifest.raster.file, ".gz");
+  const raster = openCellFile(name, manifest.layers.length, manifest.raster.layerCells, false);
   const index = new Map<string, number>();
   for (const layer of manifest.layers) {
     index.set(layerKey(layer.indicator, layer.scenario, layer.window), layer.offset);
@@ -155,7 +149,7 @@ function cellIndex(m: NexManifest, lat: number, lng: number): number | null {
 /** Read one indicator at one window/scenario for a cell; null on fill / missing layer. */
 function read(
   m: NexManifest,
-  raster: Uint16Array,
+  raster: CellValues,
   index: Map<string, number>,
   indicator: string,
   scenario: string,
@@ -164,7 +158,7 @@ function read(
 ): number | null {
   const offset = index.get(layerKey(indicator, scenario, window));
   if (offset === undefined) return null;
-  const raw = raster[offset + cell];
+  const raw = raster.at(offset + cell);
   if (raw === m.raster.fill) return null;
   if (indicator === "tnn") return Math.round((raw / m.raster.tnnScale - m.raster.tnnOffset) * 10) / 10;
   return raw;

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { gunzipSync } from "node:zlib";
+import { openCellFile, type CellValues } from "./cell-file";
 
 /**
  * Grounded riverine flood-exposure lookup over the WRI Aqueduct Floods v2 artifact
@@ -78,7 +78,7 @@ export interface FloodLookup {
   caveats: string[];
 }
 
-let cached: { manifest: FloodManifest; raster: Uint16Array; index: Map<string, number> } | undefined;
+let cached: { manifest: FloodManifest; raster: CellValues; index: Map<string, number> } | undefined;
 
 function dataPath(relativePath: string): string {
   return path.resolve(import.meta.dirname, "..", relativePath);
@@ -88,19 +88,13 @@ function layerKey(indicator: string, scenario: string, year: number): string {
   return `${indicator}|${scenario}|${year}`;
 }
 
-function load(): { manifest: FloodManifest; raster: Uint16Array; index: Map<string, number> } {
+function load(): { manifest: FloodManifest; raster: CellValues; index: Map<string, number> } {
   if (cached) return cached;
   const manifest = JSON.parse(
     fs.readFileSync(dataPath("data/flood-river.aqueduct.json"), "utf-8"),
   ) as FloodManifest;
-  const gz = fs.readFileSync(dataPath(`data/${manifest.raster.file}`));
-  const buf = gunzipSync(gz);
-  const expected = manifest.layers.length * manifest.raster.layerCells * 2;
-  if (buf.length !== expected) {
-    throw new Error(`flood raster size ${buf.length} != expected ${expected}`);
-  }
-  const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.length);
-  const raster = new Uint16Array(ab);
+  const name = path.basename(manifest.raster.file, ".gz");
+  const raster = openCellFile(name, manifest.layers.length, manifest.raster.layerCells, false);
   const index = new Map<string, number>();
   for (const layer of manifest.layers) {
     index.set(layerKey(layer.indicator, layer.scenario, layer.year), layer.offset);
@@ -133,8 +127,8 @@ export function lookupRiverFlood(lat: number, lng: number, scenario: string): Fl
     // while scenarioMap only records the Aqueduct RCP it was sourced from.
     const fracOffset = index.get(layerKey("floodedFraction", scenario, year));
     const depthOffset = index.get(layerKey("meanFloodDepth", scenario, year));
-    const fracRaw = fracOffset === undefined ? fill : raster[fracOffset + idx];
-    const depthRaw = depthOffset === undefined ? fill : raster[depthOffset + idx];
+    const fracRaw = fracOffset === undefined ? fill : raster.at(fracOffset + idx);
+    const depthRaw = depthOffset === undefined ? fill : raster.at(depthOffset + idx);
     return {
       year,
       // A dry cell (fill) is genuinely 0% flooded, not missing data.
