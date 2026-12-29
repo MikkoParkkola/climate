@@ -43,6 +43,7 @@ type AnalogCatalog = {
   method: string;
   source: string;
   candidates: AnalogCandidate[];
+  distanceReference: DistanceReference;
 };
 
 type ProjectionSnapshot = {
@@ -105,6 +106,9 @@ export type ClimateTwinResult = {
 
 let cachedCatalog: AnalogCatalog | undefined;
 
+// Written from the catalog on every build (npm run build:twin-reference).
+export const TWIN_REFERENCE_PATH = path.resolve(import.meta.dirname, "..", "data", "climate-twin-reference.json");
+
 function catalogPath(): string {
   const candidates = [
     path.resolve(import.meta.dirname, "public", "climate-analog-catalog.current.json"),
@@ -129,6 +133,7 @@ export function loadClimateAnalogCatalog(): AnalogCatalog {
       throw new Error("analog catalog candidate count mismatch");
     }
     assertSourceIdsRegistered([...CLIMATE_TWIN_SOURCE_IDS]);
+    catalog.distanceReference = JSON.parse(fs.readFileSync(TWIN_REFERENCE_PATH, "utf-8")) as DistanceReference;
     cachedCatalog = catalog;
   }
   return cachedCatalog;
@@ -188,17 +193,25 @@ function scoreVector(
   };
 }
 
-const referenceByCatalog = new WeakMap<AnalogCatalog, DistanceReference>();
+function catalogVectors(catalog: Pick<AnalogCatalog, "candidates">) {
+  const candidateRows = catalog.candidates
+    .map((candidate) => ({ candidate, vector: candidateClimateVector(candidate) }))
+    .filter((row): row is { candidate: AnalogCandidate; vector: number[] } => row.vector !== null);
+  const dims = candidateRows[0]?.vector.length ?? 0;
+  const means = Array.from({ length: dims }, (_, i) =>
+    candidateRows.reduce((sum, row) => sum + row.vector[i], 0) / candidateRows.length,
+  );
+  const stds = means.map((mean, i) => {
+    const variance = candidateRows.reduce((sum, row) => sum + (row.vector[i] - mean) ** 2, 0) / candidateRows.length;
+    return Math.sqrt(variance) || 1;
+  });
+  return { candidateRows, stds };
+}
 
-// Compares every catalog city with every other one, so the result is kept: it
-// depends only on the catalog, never on the request.
-function distanceReference(
-  catalog: AnalogCatalog,
-  candidateRows: Array<{ vector: number[] }>,
-  stds: number[],
-): DistanceReference {
-  const known = referenceByCatalog.get(catalog);
-  if (known) return known;
+// Compares every catalog city with every other one: far too slow for a request.
+// Only scripts/build-climate-twin-reference.ts and its check may call this.
+export function computeDistanceReference(catalog: Pick<AnalogCatalog, "candidates">): DistanceReference {
+  const { candidateRows, stds } = catalogVectors(catalog);
   const nearestDistances: number[] = [];
   for (let i = 0; i < candidateRows.length; i++) {
     const target = candidateRows[i].vector;
@@ -210,13 +223,11 @@ function distanceReference(
     if (Number.isFinite(nearest)) nearestDistances.push(nearest);
   }
   nearestDistances.sort((a, b) => a - b);
-  const reference = {
+  return {
     p50NearestNeighbor: rounded(quantile(nearestDistances, 0.5)),
     p75NearestNeighbor: rounded(quantile(nearestDistances, 0.75)),
     p90NearestNeighbor: rounded(quantile(nearestDistances, 0.9)),
   };
-  referenceByCatalog.set(catalog, reference);
-  return reference;
 }
 
 function qualityFor(distance: number, reference: DistanceReference): ClimateTwinResult["matchQuality"] {
@@ -236,20 +247,9 @@ export function findClimateTwin(args: {
   scenario: string;
   limit?: number;
 }): ClimateTwinResult | null {
-  const candidateRows = args.catalog.candidates
-    .map((candidate) => ({ candidate, vector: candidateClimateVector(candidate) }))
-    .filter((row): row is { candidate: AnalogCandidate; vector: number[] } => row.vector !== null);
+  const { candidateRows, stds } = catalogVectors(args.catalog);
   const target = climateVector(args.projection.temperature.monthly, args.projection.precipitation.monthly);
   if (!target || candidateRows.length === 0) return null;
-
-  const dims = target.length;
-  const means = Array.from({ length: dims }, (_, i) =>
-    candidateRows.reduce((sum, row) => sum + row.vector[i], 0) / candidateRows.length,
-  );
-  const stds = means.map((mean, i) => {
-    const variance = candidateRows.reduce((sum, row) => sum + (row.vector[i] - mean) ** 2, 0) / candidateRows.length;
-    return Math.sqrt(variance) || 1;
-  });
 
   const excludeSelf = args.year > args.catalog.catalogYear + 2;
   const matches = candidateRows
@@ -274,7 +274,7 @@ export function findClimateTwin(args: {
     })
     .sort((a, b) => a.distance - b.distance);
 
-  const reference = distanceReference(args.catalog, candidateRows, stds);
+  const reference = args.catalog.distanceReference;
   const limit = Math.max(1, Math.min(10, args.limit ?? 5));
   const alternatives = matches.slice(0, limit);
   const match = alternatives[0] ?? null;
