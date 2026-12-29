@@ -31,7 +31,8 @@ assert.match(all, /scoreDrivers[\s\S]*?sort\(\(a, b\) => Math\.abs\(b\.effect\) 
 assert.match(all, /Math\.abs\(driver\.effect\) >= 0\.05/, "storyline filters out near-zero driver movement before ranking");
 assert.match(all, /perDecade/, "storyline exposes per-decade trend rates, not only endpoint deltas");
 assert.match(all, /lowValues\?: number\[\]/, "trend charts accept low/high uncertainty series");
-assert.match(all, /const annualYears = Array\.from\(\{ length: MAX_YEAR - BASELINE_YEAR \+ 1 \}/, "trend charts render annual displayed points through 2100");
+assert.match(charts, /domainStart = BASELINE_YEAR, domainEnd = MAX_YEAR/, "trend charts run from the baseline year through 2100 by default");
+assert.match(charts, /const annualYears = Array\.from\(\{ length: domainEnd - domainStart \+ 1 \}/, "trend charts render annual displayed points over their whole range");
 assert.match(all, /interpArr\(years, values, yr\)/, "trend charts interpolate annual displayed values from grounded trajectory checkpoints");
 assert.match(all, /function ChartValuesDetails/, "trend charts expose a keyboard and touch accessible values disclosure");
 assert.match(all, /<ChartValuesDetails label=\{label\} rows=\{valueRows\} \/>/, "each trend chart wires the values disclosure");
@@ -107,10 +108,10 @@ assert.match(all, /role="note"/, "expanded receipt disclosures are announced as 
 assert.match(all, /<ReceiptDetails label="source" text=\{signal\.receipt\} \/>/, "daily-life rows expose keyboard and touch accessible source receipts");
 assert.doesNotMatch(source, /title=\{signal\.receipt\}/, "daily-life source receipts must not regress to hover-only title text");
 assert.match(all, /Not yet included in the score/, "storyline discloses important missing impact domains");
-assert.match(all, /Raw CMIP6 model-consensus annual_mean and anomaly/, "temperature KPI exposes a source receipt");
-assert.match(all, /groundwater, reservoirs, demand, or local drainage capacity/, "precipitation KPI discloses missing local water-system factors");
+assert.match(methodology, /Temperature and precipitation change<\/strong>: CMIP6/, "methodology names the temperature and precipitation source");
+assert.match(all, /Groundwater, storage, demand, and snowpack are not fully modeled here/, "water signal discloses missing local water-system factors");
 assert.match(all, /climate screening indicator, not medical or occupational-safety advice/, "heat-stress KPI has a non-advisory receipt");
-assert.match(all, /not a safety certificate or relocation recommendation/, "habitability KPI caveats interpretation");
+assert.match(all, /not a property-risk certificate, safety forecast, relocation recommendation/, "result page caveats interpretation");
 assert.match(all, /tropical_nights_per_year\?: number/, "risk cards type the raw ETCCDI tropical-nights value");
 assert.match(all, /consecutive_dry_days\?: number/, "risk cards type the raw ETCCDI consecutive-dry-days value");
 assert.match(all, /max_5day_precip_mm\?: number/, "risk cards type the raw ETCCDI Rx5day value");
