@@ -5,7 +5,6 @@ import path from "path";
 import { storage } from "./storage";
 import { DatabaseUnavailableError, isDatabaseConfigured } from "./db";
 import { MODEL_CACHE_VERSION, SOURCE_REGISTRY_VERSION } from "./model-cache-version";
-import { insertClimateLocationSchema } from "@shared/schema";
 import { z } from "zod";
 import { getRanking, rankingQuerySchema } from "./precomputed-rankings";
 import { loadSourceRegistry } from "./source-registry";
@@ -25,11 +24,14 @@ import { resolvePlaceSlug } from "./location-catalog";
 import { extractHeadline, buildLocationSeo, injectLocationSeoHtml, type LocationSeo } from "./location-seo";
 import { createHash } from "node:crypto";
 import {
+  BROWSE_LIMIT,
+  type RateLimit,
   checkRateLimit,
   lruGet,
   lruSet,
   projectionCacheKey,
 } from "./runtime-cache";
+import { OUTBOUND_TIMEOUT_MS, parsePlaceQuery, socialImageUrl, visitorKey } from "./request-safety";
 
 // Forecasts run in-process via the Node grid engine (grounded-node-model.ts);
 // the legacy Python serving subprocess has been removed. The per-IP rate limit
@@ -75,9 +77,9 @@ function databaseUnavailable(res: any) {
 // still comes only from the grounded grid.
 // ponytail: Open-Meteo only; add a Nominatim fallback if it measurably fails.
 type GeocodeHit = { name: string; latitude: number; longitude: number; country: string | null; region: string | null; lat: number; lng: number; population?: number };
-async function geocodePlaces(query: string, signal?: AbortSignal): Promise<GeocodeHit[]> {
+async function geocodePlaces(query: string): Promise<GeocodeHit[]> {
   const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(query)}&count=8&language=en&format=json`;
-  const resp = await fetch(url, { signal });
+  const resp = await fetch(url, { signal: AbortSignal.timeout(OUTBOUND_TIMEOUT_MS) });
   if (!resp.ok) throw new Error(`geocoder ${resp.status}`);
   const data = (await resp.json()) as { results?: Array<Record<string, any>> };
   return (data.results ?? []).map((r) => {
@@ -106,9 +108,9 @@ async function geocodePlaces(query: string, signal?: AbortSignal): Promise<Geoco
 function coordLabel(lat: number, lng: number): GeocodeHit {
   return { name: `${lat.toFixed(2)}, ${lng.toFixed(2)}`, latitude: lat, longitude: lng, country: null, region: null, lat, lng };
 }
-async function reverseGeocode(lat: number, lng: number, signal?: AbortSignal): Promise<GeocodeHit> {
+async function reverseGeocode(lat: number, lng: number): Promise<GeocodeHit> {
   const url = `https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat}&longitude=${lng}&localityLanguage=en`;
-  const resp = await fetch(url, { signal });
+  const resp = await fetch(url, { signal: AbortSignal.timeout(OUTBOUND_TIMEOUT_MS) });
   if (!resp.ok) throw new Error(`reverse geocoder ${resp.status}`);
   const r = (await resp.json()) as Record<string, any>;
   const city = r.city || r.locality || r.principalSubdivision || null;
@@ -487,25 +489,13 @@ function pageUrl(pagePath: string): string {
 
 // Build the absolute social-preview image URL for a page. For the forecast home
 // route (which carries place, lat, lng, year, scenario on shared links) we point
-// at the dynamic og endpoint on THIS host, forwarding only the params present.
+// at the dynamic og endpoint, forwarding only the params present.
 // Other pages keep the static branded card.
 // Honesty: we deliberately do NOT forward `score` — the og endpoint recomputes it
 // from the grounded model cache so a hand-edited URL can never fake a number.
 function buildOgImageUrl(page: SeoPage, req: any): string {
-  const staticDefault = `${SEO_BASE}/og-image.png`;
-  if (!req || page.path !== "/") return staticDefault;
-  const host = req.headers?.["x-forwarded-host"] || req.headers?.host;
-  if (!host) return staticDefault;
-  const proto = String(req.headers?.["x-forwarded-proto"] || "https").split(",")[0].trim() || "https";
-  const base = `${proto}://${host}`;
-  const query = (req.query ?? {}) as Record<string, string | undefined>;
-  const sp = new URLSearchParams();
-  for (const key of ["place", "lat", "lng", "year", "scenario", "country"]) {
-    const value = query[key];
-    if (typeof value === "string" && value.trim() !== "") sp.set(key, value);
-  }
-  const qs = sp.toString();
-  return qs ? `${base}/api/og?${qs}` : `${base}/api/og`;
+  if (!req || page.path !== "/") return `${SEO_BASE}/og-image.png`;
+  return socialImageUrl(SEO_BASE, req.query ?? {});
 }
 
 function pageSchema(page: SeoPage) {
@@ -623,13 +613,12 @@ function makeSeoHandler(page: SeoPage) {
 // result view. Cardinal rule: only grounded values reach the head.
 const LOCATION_PAGE_YEAR = MAX_FORECAST_YEAR; // headline year — the shareable "in 2100" hook
 
-// Live request origin (honours Replit/CDN forwarding headers) so the OG image is
-// fetched from the host the crawler actually hit; canonical stays SEO_BASE.
-function requestOrigin(req: any): string | null {
-  const host = req?.headers?.["x-forwarded-host"] || req?.headers?.host;
-  if (!host) return null;
-  const proto = String(req?.headers?.["x-forwarded-proto"] || "https").split(",")[0].trim() || "https";
-  return `${proto}://${String(host).split(",")[0].trim()}`;
+// True when this visitor has used up the allowance; the 429 is then already sent.
+function overLimit(req: any, res: any, kind: string, limit?: RateLimit): boolean {
+  if (checkRateLimit(`${kind}:${visitorKey(req)}`, undefined, limit)) return false;
+  setNoCacheHeaders(res);
+  res.set("Retry-After", "60").status(429).json({ message: "Too many requests. Please try again later." });
+  return true;
 }
 
 // Compute the full SEO payload for a resolved location: run the in-process model,
@@ -665,8 +654,7 @@ function computeLocationSeo(req: any, slugParam: string): LocationSeo | null {
   }
 
   const headline = extractHeadline(projection, twin);
-  const ogBase = requestOrigin(req) ?? SEO_BASE;
-  return buildLocationSeo(place, year, scenario, headline, SEO_BASE, ogBase);
+  return buildLocationSeo(place, year, scenario, headline, SEO_BASE);
 }
 
 // Development dev-server HTML for a location page. Mirrors buildDevHtml: it MUST
@@ -719,6 +707,7 @@ window.__vite_plugin_react_preamble_installed__ = true
 // invalid -> next() so the 404 guard returns a real 404 (no soft-404).
 function makeLocationSeoHandler() {
   return (req: any, res: any, next: any) => {
+    if (overLimit(req, res, "place", BROWSE_LIMIT)) return;
     try {
       const seo = computeLocationSeo(req, String(req?.params?.slug ?? ""));
       if (!seo) return next();
@@ -848,6 +837,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // Honesty: the score is recomputed server-side from the grounded model cache
   // (groundedOgScore), NEVER read from the URL. Uncached/invalid -> no number.
   app.get("/api/og", async (req, res) => {
+    if (overLimit(req, res, "image")) return;
     try {
       const params = parseOgParams(req.query as Record<string, string | undefined>);
       // Cardinal rule: never trust a client-supplied score — recompute from cache.
@@ -920,10 +910,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // Climate location routes
   app.get("/api/locations/search", async (req, res) => {
-    const query = req.query.q as string;
-    if (!query || query.length < 2) {
-      return res.json([]);
-    }
+    const query = parsePlaceQuery(req.query.q);
+    if (!query) return res.json([]);
+    if (overLimit(req, res, "search", BROWSE_LIMIT)) return;
     // Primary: live geocoder (any place on Earth, no DB needed).
     try {
       const hits = await geocodePlaces(query);
@@ -948,37 +937,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
     if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
       return res.status(400).json({ message: "valid lat and lng required" });
     }
+    if (overLimit(req, res, "search", BROWSE_LIMIT)) return;
     try {
       return res.json(await reverseGeocode(lat, lng));
     } catch (e) {
       console.warn("Reverse geocoder unavailable:", (e as Error).message);
       return res.json(coordLabel(lat, lng)); // coordinates still drive the forecast
-    }
-  });
-
-  app.post("/api/locations", async (req, res) => {
-    try {
-      const locationData = insertClimateLocationSchema.parse(req.body);
-      
-      // Check if location already exists
-      const existing = await storage.getClimateLocationByCoordinates(
-        locationData.latitude, 
-        locationData.longitude
-      );
-      
-      if (existing) {
-        return res.json(existing);
-      }
-      
-      const location = await storage.createClimateLocation(locationData);
-      res.json(location);
-    } catch (error) {
-      if (isDatabaseUnavailable(error)) return databaseUnavailable(res);
-      console.error("Error creating location:", error);
-      if (error instanceof z.ZodError) {
-        return res.status(400).json({ message: "Invalid location data", errors: error.issues });
-      }
-      res.status(500).json({ message: "Failed to create location" });
     }
   });
 
@@ -1028,10 +992,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // POST /api/climate-projection — compatibility single-year projection route.
   // Keeps the old response envelope, routed through the in-process Node grid engine.
   app.post("/api/climate-projection", async (req, res) => {
-    const clientIp = ((req.ip ?? "") || (req.socket?.remoteAddress ?? "unknown")).replace(/^::ffff:/, "");
-    if (!checkRateLimit(clientIp)) {
-      return res.status(429).json({ message: "Too many requests. Please try again later." });
-    }
+    if (overLimit(req, res, "forecast")) return;
 
     const bodySchema = z.object({
       location: z.string().min(1).max(200),
@@ -1076,10 +1037,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // real data points as the year slider moves. One request per location keeps
   // client calls within the per-IP rate limit.
   app.post("/api/climate-trajectory", async (req, res) => {
-    const clientIp = ((req.ip ?? "") || (req.socket?.remoteAddress ?? "unknown")).replace(/^::ffff:/, "");
-    if (!checkRateLimit(clientIp)) {
-      return res.status(429).json({ message: "Too many requests. Please try again later." });
-    }
+    if (overLimit(req, res, "forecast")) return;
 
     const bodySchema = z.object({
       coordinates: z.object({
@@ -1127,11 +1085,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // edge serves repeat hits with zero origin compute and a model-version bump
   // changes the ETag (and the cache key) to invalidate every cached entry.
   app.get("/api/climate-trajectory", async (req, res) => {
-    const clientIp = ((req.ip ?? "") || (req.socket?.remoteAddress ?? "0.0.0.0")).replace(/^::ffff:/, "");
-    if (!checkRateLimit(clientIp)) {
-      setNoCacheHeaders(res);
-      return res.status(429).json({ message: "Too many requests. Please try again later." });
-    }
+    if (overLimit(req, res, "forecast")) return;
 
     const querySchema = z.object({
       lat: z.coerce.number().min(-90).max(90),
@@ -1196,11 +1150,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // projection is grounded grid output; the candidate set is the registered
   // current analog catalog, not an unbounded global search.
   app.get("/api/climate-twin", async (req, res) => {
-    const clientIp = ((req.ip ?? "") || (req.socket?.remoteAddress ?? "unknown")).replace(/^::ffff:/, "");
-    if (!checkRateLimit(clientIp)) {
-      setNoCacheHeaders(res);
-      return res.status(429).json({ message: "Too many requests. Please try again later." });
-    }
+    if (overLimit(req, res, "forecast")) return;
 
     const parsed = climateTwinQuerySchema.safeParse(req.query);
     if (!parsed.success) {
@@ -1283,11 +1233,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // Global habitability rankings endpoint
   app.get("/api/climate/global-rankings", async (req, res) => {
-    const clientIp = ((req.ip ?? "") || (req.socket?.remoteAddress ?? "unknown")).replace(/^::ffff:/, "");
-    if (!checkRateLimit(clientIp)) {
-      setNoCacheHeaders(res);
-      return res.status(429).json({ message: "Too many requests. Please try again later." });
-    }
+    if (overLimit(req, res, "forecast")) return;
     const parsed = rankingQuerySchema.safeParse(req.query);
     if (!parsed.success) {
       setNoCacheHeaders(res);
@@ -1302,20 +1248,13 @@ export async function registerRoutes(app: Express): Promise<Server> {
     res.json(ranking);
   });
 
-  function clientIpOf(req: any): string {
-    return (req.ip || req.socket?.remoteAddress || "unresolved").replace("::ffff:", "");
-  }
-
   const historicalObservedQuerySchema = z.object({
     name: z.string().trim().min(1).max(200),
     country: z.string().trim().max(200).optional().default(""),
   });
 
   app.get("/api/historical-observed", (req, res) => {
-    if (!checkRateLimit(clientIpOf(req))) {
-      setNoCacheHeaders(res);
-      return res.status(429).json({ message: "Too many requests. Please try again later." });
-    }
+    if (overLimit(req, res, "forecast")) return;
     const parsed = historicalObservedQuerySchema.safeParse(req.query);
     if (!parsed.success) {
       setNoCacheHeaders(res);

@@ -113,10 +113,19 @@ export function getLocationBySlug(slug: string): CatalogLocation | null {
   return buildCatalog().get(slug) ?? null;
 }
 
+// A slug with a broken percent-code is an unknown place, not a server error.
+function decodeSlug(slug: string): string {
+  try {
+    return decodeURIComponent(slug).trim();
+  } catch {
+    return "";
+  }
+}
+
 // Parse a coordinate slug ("<lat>,<lng>", also accepts "_" separator and
 // URL-encoded forms). Returns null if it is not a valid coordinate pair.
 export function parseCoordinateSlug(slug: string): { lat: number; lng: number } | null {
-  const decoded = decodeURIComponent(slug).trim();
+  const decoded = decodeSlug(slug);
   const m = decoded.match(/^(-?\d{1,3}(?:\.\d+)?)[,_](-?\d{1,3}(?:\.\d+)?)$/);
   if (!m) return null;
   const lat = Number(m[1]);
@@ -130,7 +139,7 @@ export function parseCoordinateSlug(slug: string): { lat: number; lng: number } 
 // catalog city, then falling back to a coordinate slug for arbitrary points.
 export function resolvePlaceSlug(rawSlug: string): ResolvedPlace | null {
   if (typeof rawSlug !== "string" || rawSlug.trim() === "") return null;
-  const decoded = decodeURIComponent(rawSlug).trim();
+  const decoded = decodeSlug(rawSlug);
   const normalized = decoded.toLowerCase();
 
   const catalog = getLocationBySlug(normalized);

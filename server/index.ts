@@ -2,9 +2,15 @@ import express, { type Request, Response, NextFunction } from "express";
 import { registerRoutes } from "./routes";
 import { storage } from "./storage";
 import { isDatabaseConfigured } from "./db";
+import { publicError, securityHeaders } from "./request-safety";
 import { setupVite, serveStatic, log } from "./vite";
 
 const app = express();
+app.disable("x-powered-by");
+app.use((_req, res, next) => {
+  res.set(securityHeaders());
+  next();
+});
 app.use(express.json());
 app.use(express.urlencoded({ extended: false }));
 
@@ -54,12 +60,11 @@ app.use((req, res, next) => {
 
   const server = await registerRoutes(app);
 
-  app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
-    const status = err.status || err.statusCode || 500;
-    const message = err.message || "Internal Server Error";
-
+  app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+    const { status, message } = publicError(err);
+    if (status >= 500) console.error("request failed:", err);
+    if (res.headersSent) return next(err);
     res.status(status).json({ message });
-    throw err;
   });
 
   // importantly only setup vite in development and after

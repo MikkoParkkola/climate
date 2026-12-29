@@ -64,5 +64,10 @@ assert.ok(Number.isFinite(futureTwin.match?.distanceComponents.monthlyTemperatur
 assert.ok(Number.isFinite(futureTwin.match?.distanceComponents.monthlyPrecipitation));
 assert.ok(Number.isFinite(futureTwin.match?.deltas.annualTemperatureC));
 assert.ok(futureTwin.distanceReference.p50NearestNeighbor > 0);
+assert.equal(
+  futureTwin.distanceReference,
+  currentTwin.distanceReference,
+  "the city-to-city reference must be computed once per catalog, not once per search",
+);
 
 console.log("climate twin smoke passed");

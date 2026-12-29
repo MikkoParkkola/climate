@@ -1,11 +1,11 @@
 import {
   users, climateLocations, climateProjections, locationComparisons, climateModelCache,
   type User, type InsertUser,
-  type ClimateLocation, type InsertClimateLocation,
+  type ClimateLocation,
   type ClimateProjection, type InsertClimateProjection,
 } from "@shared/schema";
 import { db } from "./db";
-import { eq, and, gte, lte, ilike, or, sql } from "drizzle-orm";
+import { eq, and, ilike, or, sql } from "drizzle-orm";
 import {
   MODEL_CACHE_VERSION,
   SOURCE_REGISTRY_VERSION,
@@ -44,8 +44,6 @@ export interface IStorage {
   updateUserApiKeys(userId: number, nvidiaApiKey?: string, cbottleApiKey?: string): Promise<User>;
 
   getClimateLocation(id: number): Promise<ClimateLocation | undefined>;
-  getClimateLocationByCoordinates(latitude: number, longitude: number): Promise<ClimateLocation | undefined>;
-  createClimateLocation(location: InsertClimateLocation): Promise<ClimateLocation>;
   searchClimateLocations(query: string): Promise<ClimateLocation[]>;
 
   getClimateProjection(locationId: number, year: number): Promise<ClimateProjection | undefined>;
@@ -122,35 +120,6 @@ export class DatabaseStorage implements IStorage {
   async getClimateLocation(id: number): Promise<ClimateLocation | undefined> {
     const [location] = await db.select().from(climateLocations).where(eq(climateLocations.id, id));
     return location || undefined;
-  }
-
-  /**
-   * Finds a location within ±0.01° using a SQL range query rather than a
-   * full-table scan + in-memory loop.
-   */
-  async getClimateLocationByCoordinates(latitude: number, longitude: number): Promise<ClimateLocation | undefined> {
-    const tol = 0.01;
-    const [location] = await db
-      .select()
-      .from(climateLocations)
-      .where(
-        and(
-          gte(climateLocations.latitude,  latitude  - tol),
-          lte(climateLocations.latitude,  latitude  + tol),
-          gte(climateLocations.longitude, longitude - tol),
-          lte(climateLocations.longitude, longitude + tol),
-        )
-      )
-      .limit(1);
-    return location || undefined;
-  }
-
-  async createClimateLocation(insertLocation: InsertClimateLocation): Promise<ClimateLocation> {
-    const [location] = await db
-      .insert(climateLocations)
-      .values({ ...insertLocation, country: insertLocation.country || null, region: insertLocation.region || null, createdAt: new Date() })
-      .returning();
-    return location;
   }
 
   /**
