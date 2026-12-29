@@ -1,7 +1,7 @@
-import { gunzipSync } from "node:zlib";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { openCellFile, type CellValues } from "./cell-file";
 
 type GridDefinition = {
   nlat: number;
@@ -37,7 +37,7 @@ type GridManifest = {
 
 type LoadedLayer = LayerManifest & {
   axis: number[];
-  data: Int16Array;
+  data: CellValues;
 };
 
 type LoadedGrid = {
@@ -71,32 +71,22 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-function unshuffleInt16(shuffled: Buffer): Int16Array {
-  if (shuffled.length % 2 !== 0) {
-    throw new Error(`invalid shuffled int16 byte length ${shuffled.length}`);
-  }
-  const half = shuffled.length / 2;
-  const unshuffled = Buffer.allocUnsafe(shuffled.length);
-  for (let i = 0; i < half; i++) {
-    unshuffled[i * 2] = shuffled[i];
-    unshuffled[i * 2 + 1] = shuffled[half + i];
-  }
-  return new Int16Array(unshuffled.buffer, unshuffled.byteOffset, half);
-}
-
-function loadGridArtifact(manifestName: string, dataDir = defaultDataDir): LoadedGrid {
-  const manifestPath = path.join(dataDir, manifestName);
+function loadGridArtifact(manifestName: string): LoadedGrid {
+  const manifestPath = path.join(defaultDataDir, manifestName);
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as GridManifest;
-  const raw = gunzipSync(fs.readFileSync(path.join(dataDir, manifest.binary)));
+  const cellsPerSlice = manifest.grid.nlat * manifest.grid.nlon;
+  const totalBytes = manifest.layers.reduce((sum, entry) => sum + entry.bytes, 0);
+  const file = openCellFile(path.basename(manifest.binary, ".gz"), totalBytes / 2 / cellsPerSlice, cellsPerSlice, true);
   const layers = new Map<string, LoadedLayer>();
 
   for (const entry of manifest.layers) {
     const axis = entry.decades ?? entry.months ?? [0];
-    const data = unshuffleInt16(raw.subarray(entry.offset, entry.offset + entry.bytes));
+    const first = entry.offset / 2;
+    const data: CellValues = { at: (index) => file.at(first + index) };
     const expectedCells = entry.shape.reduce((product, value) => product * value, 1);
-    if (data.length !== expectedCells) {
+    if (entry.bytes / 2 !== expectedCells) {
       throw new Error(
-        `${manifestName}:${entry.layer}/${entry.scenario}/${entry.var} decoded ${data.length} cells; expected ${expectedCells}`,
+        `${manifestName}:${entry.layer}/${entry.scenario}/${entry.var} has ${entry.bytes / 2} cells; expected ${expectedCells}`,
       );
     }
     layers.set(
@@ -114,22 +104,12 @@ function loadGridArtifact(manifestName: string, dataDir = defaultDataDir): Loade
   };
 }
 
-export function loadPrimaryGrid(dataDir = defaultDataDir): LoadedGrid {
-  if (!primaryGrid || dataDir !== defaultDataDir) {
-    const loaded = loadGridArtifact("manifest.json", dataDir);
-    if (dataDir === defaultDataDir) primaryGrid = loaded;
-    return loaded;
-  }
-  return primaryGrid;
+export function loadPrimaryGrid(): LoadedGrid {
+  return (primaryGrid ??= loadGridArtifact("manifest.json"));
 }
 
-export function loadObservedGrid(dataDir = defaultDataDir): LoadedGrid {
-  if (!observedGrid || dataDir !== defaultDataDir) {
-    const loaded = loadGridArtifact("worldclim10m.manifest.json", dataDir);
-    if (dataDir === defaultDataDir) observedGrid = loaded;
-    return loaded;
-  }
-  return observedGrid;
+export function loadObservedGrid(): LoadedGrid {
+  return (observedGrid ??= loadGridArtifact("worldclim10m.manifest.json"));
 }
 
 function rawAt(layer: LoadedLayer, grid: GridDefinition, axisIndex: number, row: number, col: number): number {
@@ -137,7 +117,7 @@ function rawAt(layer: LoadedLayer, grid: GridDefinition, axisIndex: number, row:
   if (nlat !== grid.nlat || nlon !== grid.nlon) {
     throw new Error(`${layer.layer}/${layer.scenario}/${layer.var} shape does not match grid definition`);
   }
-  return layer.data[axisIndex * nlat * nlon + row * nlon + col];
+  return layer.data.at(axisIndex * nlat * nlon + row * nlon + col);
 }
 
 function bilinear(layer: LoadedLayer, grid: GridDefinition, fill: number, axisIndex: number, lat: number, lng: number): number {
@@ -257,8 +237,8 @@ export function sampleObservedBaseline(scenario: "temperature" | "precipitation"
 const COAST_RADIUS_KM = 75.0; // smallest radius classifying a 20-city validation set with zero errors; see grounded_model.py
 const KM_PER_DEG = 111.32;
 
-export function isCoastal(lat: number, lng: number, dataDir = defaultDataDir): boolean {
-  const observed = loadObservedGrid(dataDir);
+export function isCoastal(lat: number, lng: number): boolean {
+  const observed = loadObservedGrid();
   const layer = observed.layers.get(layerId({ layer: "observed-baseline", scenario: "temperature", variable: "clim" }));
   if (!layer) return true;
   const g = observed.grid;
@@ -268,7 +248,7 @@ export function isCoastal(lat: number, lng: number, dataDir = defaultDataDir): b
   let col0 = Math.floor(positiveModulo(lng - g.lon0, 360) / g.dlon + 0.5);
   row0 = clamp(row0, 0, nlat - 1);
   col0 = positiveModulo(col0, nlon);
-  const cell = (row: number, col: number): number => layer.data[row * nlon + col]; // axis index 0 (any month)
+  const cell = (row: number, col: number): number => layer.data.at(row * nlon + col); // axis index 0 (any month)
   if (cell(row0, col0) === fill) return true; // the point itself is sea/water
   const latSteps = Math.max(1, Math.ceil(COAST_RADIUS_KM / (KM_PER_DEG * Math.abs(g.dlat))));
   const cosLat = Math.max(0.05, Math.cos((lat * Math.PI) / 180));

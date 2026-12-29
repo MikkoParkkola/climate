@@ -2,6 +2,9 @@ import express, { type Request, Response, NextFunction } from "express";
 import { registerRoutes } from "./routes";
 import { storage } from "./storage";
 import { isDatabaseConfigured } from "./db";
+import { lookupRiverFlood } from "./floods";
+import { loadObservedGrid, loadPrimaryGrid } from "./grid-reader";
+import { lookupHumidHeat } from "./nex-gddp";
 import { publicError, securityHeaders } from "./request-safety";
 import { setupVite, serveStatic, log } from "./vite";
 
@@ -45,6 +48,13 @@ app.use((req, res, next) => {
 });
 
 (async () => {
+  // Open the four climate cell files now: a missing or cut-off file must stop
+  // the start, not surface later as a visitor's failed forecast.
+  loadPrimaryGrid();
+  loadObservedGrid();
+  lookupHumidHeat(0, 0, "ssp245");
+  lookupRiverFlood(0, 0, "ssp245");
+
   if (isDatabaseConfigured()) {
     try {
       const purgedRows = await storage.purgeIncompatibleModelCache();
