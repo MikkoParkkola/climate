@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { climateTwinQuerySchema, findClimateTwin, loadClimateAnalogCatalog } from "../server/climate-twin";
+import {
+  climateTwinQuerySchema,
+  computeDistanceReference,
+  findClimateTwin,
+  loadClimateAnalogCatalog,
+} from "../server/climate-twin";
+import { projectClimate } from "../server/grounded-node-model";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const pythonBin = process.env.PYTHON_BIN || "python3";
@@ -64,10 +70,29 @@ assert.ok(Number.isFinite(futureTwin.match?.distanceComponents.monthlyTemperatur
 assert.ok(Number.isFinite(futureTwin.match?.distanceComponents.monthlyPrecipitation));
 assert.ok(Number.isFinite(futureTwin.match?.deltas.annualTemperatureC));
 assert.ok(futureTwin.distanceReference.p50NearestNeighbor > 0);
-assert.equal(
-  futureTwin.distanceReference,
-  currentTwin.distanceReference,
-  "the city-to-city reference must be computed once per catalog, not once per search",
-);
+
+// The prepared reference must match the catalog, and a search must use it as it is.
+assert.deepEqual(catalog.distanceReference, computeDistanceReference(catalog), "run npm run build:twin-reference");
+const marked = { p50NearestNeighbor: 1, p75NearestNeighbor: 2, p90NearestNeighbor: 3 };
+const markedTwin = findClimateTwin({
+  catalog: { ...catalog, distanceReference: marked },
+  projection: futureHelsinki,
+  lat: 60.17,
+  lng: 24.94,
+  year: 2050,
+  scenario: "ssp245",
+});
+assert.equal(markedTwin?.distanceReference, marked, "a search must never compute the reference itself");
+
+// Answers recorded before the reference was prepared ahead of time.
+for (const [lat, lng, year, scenario, name, distance, quality] of [
+  [60.17, 24.94, 2100, "ssp245", "Klaipeda", 0.163, "distant-catalog-match"],
+  [48.85, 2.35, 2050, "ssp585", "Orleans", 0.122, "moderate-catalog-match"],
+  [-33.87, 151.21, 2026, "ssp126", "Sydney", 0.01, "close-catalog-match"],
+  [1.35, 103.82, 2100, "ssp370", "Samarinda", 0.181, "distant-catalog-match"],
+] as const) {
+  const twin = findClimateTwin({ catalog, projection: projectClimate(lat, lng, year, scenario), lat, lng, year, scenario });
+  assert.deepEqual([twin?.match?.candidate.name, twin?.match?.distance, twin?.matchQuality], [name, distance, quality]);
+}
 
 console.log("climate twin smoke passed");
