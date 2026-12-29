@@ -27,17 +27,24 @@ export const RATE_LIMIT_REFILL_PER_MIN = 120; // tokens replenished per minute p
 // without bound; idle (fully refilled) buckets are pruned first.
 export const RATE_LIMIT_MAX_TRACKED_IPS = 50_000;
 
-const REFILL_PER_MS = RATE_LIMIT_REFILL_PER_MIN / 60_000;
+export type RateLimit = { burst: number; refillPerMin: number };
+const DEFAULT_LIMIT: RateLimit = { burst: RATE_LIMIT_BURST, refillPerMin: RATE_LIMIT_REFILL_PER_MIN };
+// For place pages and place search: cheap for us, and search engines read many
+// pages in a row. Generous too because visitors behind one proxy may share it.
+export const BROWSE_LIMIT: RateLimit = { burst: 300, refillPerMin: 600 };
 
-type Bucket = { tokens: number; updatedAt: number };
+type Bucket = { tokens: number; updatedAt: number; limit: RateLimit };
 const buckets = new Map<string, Bucket>();
+
+function refilledTokens(b: Bucket, now: number): number {
+  return Math.min(b.limit.burst, b.tokens + (now - b.updatedAt) * (b.limit.refillPerMin / 60_000));
+}
 
 function pruneBuckets(now: number): void {
   // Drop fully-refilled (idle) buckets first — they carry no state worth keeping.
   const idle: string[] = [];
   buckets.forEach((b, ip) => {
-    const refilled = Math.min(RATE_LIMIT_BURST, b.tokens + (now - b.updatedAt) * REFILL_PER_MS);
-    if (refilled >= RATE_LIMIT_BURST) idle.push(ip);
+    if (refilledTokens(b, now) >= b.limit.burst) idle.push(ip);
   });
   for (const ip of idle) {
     if (buckets.size <= RATE_LIMIT_MAX_TRACKED_IPS) return;
@@ -52,19 +59,17 @@ function pruneBuckets(now: number): void {
 }
 
 // Returns true if the request is allowed (a token was consumed), false if the
-// bucket is empty and the request should be rejected (HTTP 429).
-export function checkRateLimit(ip: string, now: number = Date.now()): boolean {
-  let bucket = buckets.get(ip);
+// bucket is empty and the request should be rejected (HTTP 429). Prefix the key
+// ("place:<ip>") to give one kind of request its own allowance.
+export function checkRateLimit(key: string, now: number = Date.now(), limit: RateLimit = DEFAULT_LIMIT): boolean {
+  let bucket = buckets.get(key);
   if (!bucket) {
     if (buckets.size >= RATE_LIMIT_MAX_TRACKED_IPS) pruneBuckets(now);
-    bucket = { tokens: RATE_LIMIT_BURST, updatedAt: now };
-    buckets.set(ip, bucket);
-  } else {
-    const elapsed = now - bucket.updatedAt;
-    if (elapsed > 0) {
-      bucket.tokens = Math.min(RATE_LIMIT_BURST, bucket.tokens + elapsed * REFILL_PER_MS);
-      bucket.updatedAt = now;
-    }
+    bucket = { tokens: limit.burst, updatedAt: now, limit };
+    buckets.set(key, bucket);
+  } else if (now > bucket.updatedAt) {
+    bucket.tokens = refilledTokens(bucket, now);
+    bucket.updatedAt = now;
   }
   if (bucket.tokens >= 1) {
     bucket.tokens -= 1;

@@ -161,9 +161,14 @@ function quantile(sorted: number[], q: number): number {
   return sorted[base] + rest * (next - sorted[base]);
 }
 
-function rms(values: number[]): number {
-  if (values.length === 0) return 0;
-  return Math.sqrt(values.reduce((sum, value) => sum + value * value, 0) / values.length);
+// Root-mean-square of the standardized differences over dimensions [from, to).
+function standardizedDistance(target: number[], candidate: number[], stds: number[], from = 0, to = target.length): number {
+  let sum = 0;
+  for (let i = from; i < to; i++) {
+    const z = (target[i] - candidate[i]) / stds[i];
+    sum += z * z;
+  }
+  return Math.sqrt(sum / (to - from));
 }
 
 function rounded(value: number, digits = 3): number {
@@ -176,30 +181,42 @@ function scoreVector(
   candidate: number[],
   stds: number[],
 ): { distance: number; temperature: number; precipitation: number } {
-  const zScores = candidate.map((value, i) => (target[i] - value) / stds[i]);
   return {
-    distance: rms(zScores),
-    temperature: rms(zScores.slice(0, 12)),
-    precipitation: rms(zScores.slice(12)),
+    distance: standardizedDistance(target, candidate, stds),
+    temperature: standardizedDistance(target, candidate, stds, 0, 12),
+    precipitation: standardizedDistance(target, candidate, stds, 12),
   };
 }
 
-function distanceReference(candidateRows: Array<{ vector: number[] }>, stds: number[]): DistanceReference {
+const referenceByCatalog = new WeakMap<AnalogCatalog, DistanceReference>();
+
+// Compares every catalog city with every other one, so the result is kept: it
+// depends only on the catalog, never on the request.
+function distanceReference(
+  catalog: AnalogCatalog,
+  candidateRows: Array<{ vector: number[] }>,
+  stds: number[],
+): DistanceReference {
+  const known = referenceByCatalog.get(catalog);
+  if (known) return known;
   const nearestDistances: number[] = [];
   for (let i = 0; i < candidateRows.length; i++) {
     const target = candidateRows[i].vector;
-    const nearest = candidateRows
-      .filter((_, j) => j !== i)
-      .map((row) => scoreVector(target, row.vector, stds).distance)
-      .sort((a, b) => a - b)[0];
+    let nearest = Infinity;
+    for (let j = 0; j < candidateRows.length; j++) {
+      if (j === i) continue;
+      nearest = Math.min(nearest, standardizedDistance(target, candidateRows[j].vector, stds));
+    }
     if (Number.isFinite(nearest)) nearestDistances.push(nearest);
   }
   nearestDistances.sort((a, b) => a - b);
-  return {
+  const reference = {
     p50NearestNeighbor: rounded(quantile(nearestDistances, 0.5)),
     p75NearestNeighbor: rounded(quantile(nearestDistances, 0.75)),
     p90NearestNeighbor: rounded(quantile(nearestDistances, 0.9)),
   };
+  referenceByCatalog.set(catalog, reference);
+  return reference;
 }
 
 function qualityFor(distance: number, reference: DistanceReference): ClimateTwinResult["matchQuality"] {
@@ -257,7 +274,7 @@ export function findClimateTwin(args: {
     })
     .sort((a, b) => a.distance - b.distance);
 
-  const reference = distanceReference(candidateRows, stds);
+  const reference = distanceReference(args.catalog, candidateRows, stds);
   const limit = Math.max(1, Math.min(10, args.limit ?? 5));
   const alternatives = matches.slice(0, limit);
   const match = alternatives[0] ?? null;

@@ -8,6 +8,7 @@
 // hook is the climate twin ("<city> in <year> may feel like <analog> today"),
 // the single most shareable sentence the engine already computes.
 import type { ResolvedPlace } from "./location-catalog";
+import { socialImageUrl } from "./request-safety";
 
 export interface LocationHeadline {
   warmingC: number | null;
@@ -80,8 +81,8 @@ function fmtWarming(c: number): string {
 }
 
 // Build every head string for a place page. `base` is the canonical origin
-// (https://fupit.com); `ogBase` is the live request origin so the OG image is
-// fetched from the host the crawler actually hit (custom domain or .replit.app).
+// (https://fupit.com); `ogBase` is the origin of the OG image. Never pass a
+// request's host header here: any caller can set it.
 export function buildLocationSeo(
   place: ResolvedPlace,
   year: number,
@@ -118,13 +119,13 @@ export function buildLocationSeo(
 
   // OG image — reuse the dynamic card endpoint with this location's params. The
   // endpoint recomputes the score from cache, so the URL cannot fake a number.
-  const sp = new URLSearchParams();
-  sp.set("place", label);
-  sp.set("lat", String(place.lat));
-  sp.set("lng", String(place.lng));
-  sp.set("year", String(year));
-  sp.set("scenario", scenario);
-  const ogImageUrl = `${ogBase}/api/og?${sp.toString()}`;
+  const ogImageUrl = socialImageUrl(ogBase, {
+    place: label,
+    lat: String(place.lat),
+    lng: String(place.lng),
+    year: String(year),
+    scenario,
+  });
 
   // JSON-LD Place + grounded climate summary (schema.org), so search engines and
   // AI answers can cite the projection. Only grounded values become properties.
